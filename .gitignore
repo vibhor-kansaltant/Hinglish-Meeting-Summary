@@ -33,3 +33,6 @@ desktop.ini
 .idea/
 *.suo
 *.user
+
+# Runtime log
+transcriber.log*

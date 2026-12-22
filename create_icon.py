@@ -166,7 +166,7 @@ def create_shortcut():
 $ws = New-Object -ComObject WScript.Shell
 $s  = $ws.CreateShortcut("{lnk_str}")
 $s.TargetPath       = "{pythonw}"
-$s.Arguments        = '"{tray_script}" --model medium --chunk 30'
+$s.Arguments        = '"{tray_script}"'
 $s.WorkingDirectory = "{work_dir}"
 $s.IconLocation     = "{icon_path},0"
 $s.Description      = "Auto-transcribe Zoom and Teams meetings with Whisper"

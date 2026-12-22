@@ -1,8 +1,8 @@
-openai-whisper
-sounddevice
+faster-whisper
+PyAudioWPatch
 numpy
-psutil
 scipy
+psutil
 anthropic
 pystray
 pillow

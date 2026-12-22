@@ -2,7 +2,7 @@ import os, subprocess, sys
 from pathlib import Path
 
 python_w   = str(Path(sys.executable).parent / "pythonw.exe")
-lnk_args   = r'"C:\Users\kansal vibhor\zoom_transcriber\tray_app.py" --model medium --chunk 30'
+lnk_args   = r'"C:\Users\kansal vibhor\zoom_transcriber\tray_app.py"'
 work_dir   = r'C:\Users\kansal vibhor\zoom_transcriber'
 icon       = r'C:\Users\kansal vibhor\zoom_transcriber\zoom_transcriber.ico'
 

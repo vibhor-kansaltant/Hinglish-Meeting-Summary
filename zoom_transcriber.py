@@ -1,420 +1,321 @@
 #!/usr/bin/env python3
 """
-Zoom Meeting Transcriber
-========================
-Automatically detects when Zoom is running, records mic + system audio
-via WASAPI loopback, transcribes in real-time using OpenAI Whisper,
-and saves a timestamped transcript to ~/Documents/ZoomTranscripts/.
+Zoom & Teams Meeting Transcriber
+================================
+Watches for a Zoom/Teams meeting. When one starts, a short-lived worker process
+records your mic ("Me") and the speaker output ("Them", via WASAPI loopback),
+transcribes both locally with faster-whisper (large-v3-turbo on the GPU), and
+writes a speaker-labelled transcript plus a Claude summary to
+~/Documents/ZoomTranscripts/. The worker exits when the meeting ends, so the
+model is only in RAM/VRAM during meetings.
 
 Usage:
-    python zoom_transcriber.py [--model base] [--output DIR] [--chunk 30]
+    python zoom_transcriber.py [--model large-v3-turbo] [--output DIR]
+    python zoom_transcriber.py --selftest
 """
 
-import os
-import sys
-import time
-import queue
-import threading
-import tempfile
 import argparse
+import difflib
+import importlib.util
+import logging
+import logging.handlers
+import multiprocessing as mp
+import os
+import re
+import sys
+import threading
+import time
 from datetime import datetime
-
-# ── Ensure ffmpeg is on PATH ───────────────────────────────────────────────────
-# First try the app's own directory (ffmpeg.exe copied here during setup),
-# then fall back to the imageio-ffmpeg bundled binary.
-_app_dir = os.path.dirname(os.path.abspath(__file__))
-os.environ["PATH"] = _app_dir + os.pathsep + os.environ.get("PATH", "")
-try:
-    import imageio_ffmpeg as _iio_ff
-    _ff_dir = os.path.dirname(_iio_ff.get_ffmpeg_exe())
-    os.environ["PATH"] = _ff_dir + os.pathsep + os.environ["PATH"]
-    # imageio bundles ffmpeg with a version suffix; make it callable as 'ffmpeg'
-    _ff_src = _iio_ff.get_ffmpeg_exe()
-    _ff_dst = os.path.join(_app_dir, "ffmpeg.exe")
-    if not os.path.exists(_ff_dst):
-        import shutil
-        shutil.copy2(_ff_src, _ff_dst)
-except Exception:
-    pass
 from pathlib import Path
 
 import numpy as np
 import psutil
-import sounddevice as sd
-import scipy.io.wavfile as wavfile
-import whisper
 
-# ── Constants ─────────────────────────────────────────────────────────────────
-SAMPLE_RATE = 16_000          # Whisper expects 16 kHz
-POLL_INTERVAL = 5             # seconds between meeting checks
-BLOCKSIZE = 8_000             # ~0.5 s per callback block
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_OUTPUT = Path.home() / "Documents" / "ZoomTranscripts"
+DEFAULT_MODEL = "large-v3-turbo"   # GPU model (best accuracy / speed)
+CPU_MODEL = "small"                # fallback when no usable GPU — keeps CPU load low
+SAMPLE_RATE = 16_000               # Whisper expects 16 kHz mono
+POLL_INTERVAL = 5                  # seconds between meeting checks
 
-# Zoom: CptHost.exe is spawned only during an active meeting (audio/video).
-ZOOM_IN_MEETING_PROCESS = "CptHost.exe"
+# Audio is cut at natural pauses: once a buffer holds MIN_CHUNK seconds and the
+# last PAUSE seconds are quiet, it is transcribed. MAX_CHUNK forces a cut at the
+# quietest point so long monologues still stream out.
+MIN_CHUNK, MAX_CHUNK, PAUSE = 12.0, 40.0, 0.6
+MIN_SPEECH_RMS = 0.002   # speaker echo on the laptop mic measures ~0.0005; real speech ~0.01+
 
-# Teams: no single process reliably signals "in meeting", so we check window
-# titles via the Win32 API (no extra deps needed — ctypes is stdlib).
-# When in a meeting the window title is "<Topic> | Microsoft Teams".
-# Teams processes (either old or new Teams client).
+# Minimal Hinglish prompt — nudges Whisper to Roman-script Hindi
+HINGLISH_PROMPT = "Theek hai. Haan."
+HALLUCINATIONS = re.compile(
+    r"\s*\b(?:thanks|thank you) for watching\b[.!]*|\s*\b(?:please |like and )?subscribe\b[.!]*",
+    re.IGNORECASE,
+)
+
+ZOOM_IN_MEETING_PROCESS = "CptHost.exe"   # Zoom spawns this only during a meeting
 TEAMS_PROCESSES = {"Teams.exe", "ms-teams.exe"}
 
+log = logging.getLogger("transcriber")
 
-# ── Audio Recorder ────────────────────────────────────────────────────────────
-class AudioRecorder:
-    """Captures microphone and system audio simultaneously."""
 
-    def __init__(self, sample_rate: int = SAMPLE_RATE):
-        self.sample_rate = sample_rate
-        self._mic_buf: list = []
-        self._sys_buf: list = []
+def setup_logging():
+    """Log to transcriber.log (pythonw has no console) and to stdout when present."""
+    if log.handlers:
+        return
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(process)d] %(levelname)s %(message)s", "%H:%M:%S")
+    fh = logging.handlers.RotatingFileHandler(
+        APP_DIR / "transcriber.log", maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    fh.setFormatter(fmt)
+    log.addHandler(fh)
+    if sys.stdout:
+        sh = logging.StreamHandler()
+        sh.setFormatter(fmt)
+        log.addHandler(sh)
+
+
+# ── Audio capture ─────────────────────────────────────────────────────────────
+class Source:
+    """One audio stream (mic or loopback), buffered and cut at natural pauses."""
+
+    def __init__(self, label: str, rate: int, channels: int):
+        self.label, self.rate, self.channels = label, rate, channels
+        self._blocks: list = []             # (arrival_time, raw bytes) from the audio thread
         self._lock = threading.Lock()
-        self._mic_stream = None
-        self._sys_stream = None
-        self._sys_native_rate = 48000   # captured at device's native rate, resampled on drain
-        self._mic_native_rate = 16000   # same, for mic
-        self.has_system_audio = False
+        self.buf = np.zeros(0, np.float32)  # pending mono audio at native rate
+        self.t0 = 0.0                       # wall-clock time of buf[0]
+        self.last_data = time.time()
 
-    # ── Callbacks ──────────────────────────────────────────────────────────────
-    def _mic_cb(self, indata, frames, t, status):
+    def callback(self, in_data, frame_count, time_info, status):
         with self._lock:
-            self._mic_buf.append(indata.copy())
+            self._blocks.append((time.time(), in_data))
+        return (None, 0)  # paContinue
 
-    def _sys_cb(self, indata, frames, t, status):
+    def _pull(self):
         with self._lock:
-            self._sys_buf.append(indata.copy())
+            blocks, self._blocks = self._blocks, []
+        if not blocks:
+            return
+        audio = np.frombuffer(b"".join(b for _, b in blocks), np.float32)
+        audio = audio.reshape(-1, self.channels).mean(axis=1)
+        if not len(self.buf):
+            first_t, first_b = blocks[0]
+            self.t0 = first_t - len(first_b) / (4 * self.channels * self.rate)
+        self.buf = np.concatenate([self.buf, audio])
+        self.last_data = blocks[-1][0]
 
-    # ── Device detection ───────────────────────────────────────────────────────
-    @staticmethod
-    def _find_mic_device():
-        """
-        Find the real microphone device index under WASAPI, explicitly
-        skipping VB-Cable and Stereo Mix which are not real mics.
-        Returns (device_index, native_samplerate) or (None, 16000).
-        """
-        SKIP_KEYWORDS = {"cable", "stereo mix", "virtual", "mapper", "primary"}
-        MIC_KEYWORDS  = {"microphone", "mic", "input", "array"}
-        try:
-            wasapi_idx = next(
-                (i for i, api in enumerate(sd.query_hostapis())
-                 if "WASAPI" in api["name"]),
-                None,
-            )
-            devices = list(enumerate(sd.query_devices()))
-
-            # Prefer a real mic under WASAPI
-            for i, dev in devices:
-                name = dev["name"].lower()
-                if dev["max_input_channels"] > 0 and dev["hostapi"] == wasapi_idx:
-                    if any(s in name for s in SKIP_KEYWORDS):
-                        continue
-                    if any(m in name for m in MIC_KEYWORDS):
-                        return i, int(dev["default_samplerate"])
-
-            # Fallback: any WASAPI input that isn't VB-Cable/Stereo Mix
-            for i, dev in devices:
-                name = dev["name"].lower()
-                if dev["max_input_channels"] > 0 and dev["hostapi"] == wasapi_idx:
-                    if not any(s in name for s in SKIP_KEYWORDS):
-                        return i, int(dev["default_samplerate"])
-        except Exception as exc:
-            print(f"[WARN] Mic detection failed: {exc}")
-        return None, 16000
-
-    def _wasapi_loopback_device(self):
-        """
-        Return (device_index, num_channels, native_samplerate).
-        Prefers 'Stereo Mix', falls back to any WASAPI input.
-        """
-        try:
-            wasapi_idx = next(
-                (i for i, api in enumerate(sd.query_hostapis())
-                 if "WASAPI" in api["name"]),
-                None,
-            )
-            if wasapi_idx is None:
-                return None, 0, 48000
-
-            devices = list(enumerate(sd.query_devices()))
-
-            # 1. VB-Cable Output — most reliable, captures exactly what apps play
-            for i, dev in devices:
-                if (dev["max_input_channels"] > 0
-                        and "cable output" in dev["name"].lower()):
-                    return i, dev["max_input_channels"], int(dev["default_samplerate"])
-
-            # 2. Stereo Mix — standard Windows loopback (WASAPI)
-            for i, dev in devices:
-                if (dev["hostapi"] == wasapi_idx
-                        and dev["max_input_channels"] > 0
-                        and "stereo mix" in dev["name"].lower()):
-                    return i, dev["max_input_channels"], int(dev["default_samplerate"])
-
-            # 3. Any device with "loopback" in the name
-            for i, dev in devices:
-                if (dev["hostapi"] == wasapi_idx
-                        and dev["max_input_channels"] > 0
-                        and "loopback" in dev["name"].lower()):
-                    return i, dev["max_input_channels"], int(dev["default_samplerate"])
-
-        except Exception as exc:
-            print(f"[WARN] Loopback device search failed: {exc}")
-        return None, 0, 48000
-
-    # ── Start / Stop ───────────────────────────────────────────────────────────
-    def start(self):
-        with self._lock:
-            self._mic_buf.clear()
-            self._sys_buf.clear()
-
-        # Microphone — explicitly find a real mic, skip VB-Cable/Stereo Mix
-        mic_dev, mic_native_rate = self._find_mic_device()
-        try:
-            mic_info = sd.query_devices(mic_dev) if mic_dev is not None else {}
-            self._mic_stream = sd.InputStream(
-                device=mic_dev,
-                samplerate=mic_native_rate,
-                channels=1,
-                dtype="float32",
-                callback=self._mic_cb,
-                blocksize=int(mic_native_rate * BLOCKSIZE / self.sample_rate),
-            )
-            self._mic_native_rate = mic_native_rate
-            self._mic_stream.start()
-            print(f"[INFO] Microphone capture started ({mic_info.get('name', 'default')}).")
-        except Exception as exc:
-            print(f"[WARN] Could not open microphone: {exc}")
-
-        # System audio via Stereo Mix / WASAPI loopback device
-        loopback_dev, loopback_ch, native_rate = self._wasapi_loopback_device()
-        if loopback_dev is not None:
-            try:
-                dev_info = sd.query_devices(loopback_dev)
-                ch = min(loopback_ch, 2)
-                # Capture at device's native rate; resample to 16 kHz during drain
-                self._sys_native_rate = native_rate
-                sys_blocksize = int(native_rate * BLOCKSIZE / self.sample_rate)
-                self._sys_stream = sd.InputStream(
-                    device=loopback_dev,
-                    samplerate=native_rate,
-                    channels=ch,
-                    dtype="float32",
-                    callback=self._sys_cb,
-                    blocksize=sys_blocksize,
-                )
-                self._sys_stream.start()
-                self.has_system_audio = True
-                print(f"[INFO] System audio capture started ({dev_info['name']}, "
-                      f"{native_rate} Hz).")
-            except Exception as exc:
-                print(f"[WARN] System audio unavailable: {exc}")
-                print("[WARN] Recording microphone only.")
-        else:
-            print("[WARN] No Stereo Mix / loopback device found — mic only.")
-
-    def stop(self):
-        for stream in (self._mic_stream, self._sys_stream):
-            if stream:
-                try:
-                    stream.stop()
-                    stream.close()
-                except Exception:
-                    pass
-        self._mic_stream = None
-        self._sys_stream = None
-        self.has_system_audio = False
-
-    # ── Drain buffers ──────────────────────────────────────────────────────────
-    def drain(self):
-        """
-        Extract all buffered audio, mix mic + system audio, return a
-        mono float32 numpy array at self.sample_rate.  Returns None if empty.
-        """
-        with self._lock:
-            mic_chunks = self._mic_buf[:]
-            sys_chunks = self._sys_buf[:]
-            self._mic_buf.clear()
-            self._sys_buf.clear()
-
-        if not mic_chunks and not sys_chunks:
+    def take(self, final: bool = False):
+        """Return (start_time, 16 kHz audio) when a chunk is ready, else None."""
+        self._pull()
+        n, r = len(self.buf), self.rate
+        if n < r:  # under 1 s — keep buffering unless the meeting is over
+            if final:
+                self.buf = self.buf[:0]
             return None
 
-        def concat_mono(chunks, stereo=False):
-            if not chunks:
-                return None
-            arr = np.concatenate(chunks)
-            if stereo and arr.ndim > 1:
-                arr = arr.mean(axis=1)
-            return arr.flatten()
+        cut = None
+        stalled = time.time() - self.last_data > 2.0   # loopback goes quiet when nothing plays
+        if final or stalled:
+            cut = n
+        elif n >= MIN_CHUNK * r:
+            tail = self.buf[-int(PAUSE * r):]
+            if _rms(tail) < max(0.004, 0.15 * _rms(self.buf)):
+                cut = n
+            elif n >= MAX_CHUNK * r:
+                cut = _quietest_point(self.buf, r, search_from=n - int(10 * r))
+        if cut is None:
+            return None
 
-        mic_audio = concat_mono(mic_chunks, stereo=False)
-        sys_audio = concat_mono(sys_chunks, stereo=True)
-
-        # Resample both streams to target rate (16 kHz) if captured at different rates
-        from scipy.signal import resample_poly
-        from math import gcd
-
-        def resample(audio, native_rate):
-            if audio is None or native_rate == self.sample_rate:
-                return audio
-            g = gcd(self.sample_rate, native_rate)
-            return resample_poly(audio, self.sample_rate // g, native_rate // g).astype(np.float32)
-
-        mic_audio = resample(mic_audio, self._mic_native_rate)
-        sys_audio = resample(sys_audio, self._sys_native_rate)
-
-        if mic_audio is None:
-            return sys_audio
-        if sys_audio is None:
-            return mic_audio
-
-        # Pad shorter array then mix
-        max_len = max(len(mic_audio), len(sys_audio))
-        mic_p = np.pad(mic_audio, (0, max_len - len(mic_audio)))
-        sys_p = np.pad(sys_audio, (0, max_len - len(sys_audio)))
-        return np.clip(mic_p * 0.55 + sys_p * 0.55, -1.0, 1.0)
+        chunk, t0 = self.buf[:cut], self.t0
+        self.buf, self.t0 = self.buf[cut:], self.t0 + cut / r
+        return t0, _resample(chunk, r)
 
 
-# ── Main Application ──────────────────────────────────────────────────────────
-class ZoomTranscriber:
-    def __init__(self, model_size="base", output_dir=None, chunk_duration=30):
-        self.model_size = model_size
-        self.chunk_duration = chunk_duration
-        self.output_dir = (
-            Path(output_dir) if output_dir
-            else Path.home() / "Documents" / "ZoomTranscripts"
-        )
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+def _rms(a: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(a * a))) if len(a) else 0.0
 
-        self.recorder = AudioRecorder()
-        self.model = None
 
-        self._transcript_file = None
-        self._zoom_active = False
-        self._stop_event = threading.Event()
-        self._audio_q = queue.Queue()
+def _quietest_point(a: np.ndarray, rate: int, search_from: int) -> int:
+    win = int(0.1 * rate)
+    seg = a[search_from:]
+    seg = seg[: len(seg) - len(seg) % win].reshape(-1, win)
+    return search_from + int(np.argmin((seg * seg).mean(axis=1))) * win + win // 2
 
-    # ── Whisper ────────────────────────────────────────────────────────────────
-    def _load_model(self):
-        print(f"[INFO] Loading Whisper '{self.model_size}' model…")
+
+def _resample(a: np.ndarray, rate: int) -> np.ndarray:
+    if rate == SAMPLE_RATE:
+        return a.astype(np.float32)
+    from math import gcd
+    from scipy.signal import resample_poly
+    g = gcd(SAMPLE_RATE, rate)
+    return resample_poly(a, SAMPLE_RATE // g, rate // g).astype(np.float32)
+
+
+class Recorder:
+    """Default mic + true WASAPI loopback of the default speakers (no VB-Cable needed)."""
+
+    def __init__(self):
+        self._pa = None
+        self._streams = []
+        self.sources: list[Source] = []
+
+    def start(self):
+        import pyaudiowpatch as pyaudio
+        self._pa = pa = pyaudio.PyAudio()
+        wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+        devices = [("Me", pa.get_device_info_by_index(wasapi["defaultInputDevice"]))]
         try:
-            import truststore
-            truststore.inject_into_ssl()
-        except ImportError:
-            pass
-        self.model = whisper.load_model(self.model_size)
-        print(f"[INFO] Whisper ready.\n")
-
-    def _transcribe(self, audio: np.ndarray) -> str:
-        if audio is None or len(audio) < SAMPLE_RATE:
-            return ""
-        # Skip near-silent chunks — prevents Whisper from hallucinating prompt text
-        rms = float(np.sqrt(np.mean(audio ** 2)))
-        if rms < 0.002:
-            return ""
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            tmp = f.name
-        try:
-            audio_i16 = (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16)
-            wavfile.write(tmp, SAMPLE_RATE, audio_i16)
-
-            # Short Hinglish prompt — guides Whisper toward Roman-script output.
-            # Keep it minimal to reduce hallucination risk on silent/noisy chunks.
-            hinglish_prompt = "Theek hai. Haan."
-
-            result = self.model.transcribe(
-                tmp,
-                language=None,          # auto-detect: captures Hindi, English, Hinglish
-                beam_size=5,
-                fp16=False,
-                condition_on_previous_text=False,
-                initial_prompt=hinglish_prompt,
-                no_speech_threshold=0.8,        # suppress hallucinations on silence (higher = less filtering)
-                compression_ratio_threshold=2.4, # detect & reject repetitive outputs
-            )
-            text = result["text"].strip()
-
-            # Guard against hallucinations:
-            # 1. Reject if a sentence repeats 2+ times (Whisper looping)
-            sentences = [s.strip() for s in text.replace(".", "|").replace("?", "|").replace("!", "|").split("|") if s.strip()]
-            if len(sentences) >= 3:
-                if len(set(sentences)) == 1:
-                    return ""  # all sentences identical
-                # Check if any sentence appears 3+ times
-                from collections import Counter
-                counts = Counter(sentences)
-                if counts.most_common(1)[0][1] >= 3:
-                    return ""
-
-            # 2. Reject known Whisper hallucinations (common on silence/background noise)
-            HALLUCINATIONS = {
-                "theek hai", "haan", "theek hai haan",
-                "thank you for watching", "thank you", "thanks for watching",
-                "please subscribe", "subscribe", "like and subscribe",
-                "transcript of a business meeting in hinglish",
-                "hindi words in roman script", "hinglish",
-                "[music]", "[applause]", "[silence]",
-            }
-            if text.lower().strip(".").strip("!").strip("?").strip() in HALLUCINATIONS:
-                return ""
-
-            return text
-
+            devices.append(("Them", pa.get_default_wasapi_loopback()))
         except Exception as exc:
-            print(f"[WARN] Transcription error: {exc}")
-            return ""
-        finally:
+            log.warning("No WASAPI loopback device — recording mic only: %s", exc)
+
+        for label, dev in devices:
+            rate, ch = int(dev["defaultSampleRate"]), dev["maxInputChannels"]
+            src = Source(label, rate, ch)
             try:
-                os.unlink(tmp)
-            except OSError:
+                stream = pa.open(format=pyaudio.paFloat32, channels=ch, rate=rate, input=True,
+                                 input_device_index=dev["index"], frames_per_buffer=rate // 10,
+                                 stream_callback=src.callback)
+                stream.start_stream()
+            except Exception as exc:
+                log.warning("Could not open %s (%s): %s", label, dev["name"], exc)
+                continue
+            self._streams.append(stream)
+            self.sources.append(src)
+            log.info("Capturing %s from %s @ %d Hz", label, dev["name"], rate)
+
+    def stop(self):
+        for s in self._streams:
+            try:
+                s.stop_stream()
+                s.close()
+            except Exception:
                 pass
+        self._streams.clear()
+        if self._pa:
+            self._pa.terminate()
+            self._pa = None
 
-    # ── Transcript file ────────────────────────────────────────────────────────
-    def _open_transcript(self, app: str = "Meeting"):
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        prefix = app.lower()   # "zoom" or "teams"
-        self._transcript_file = self.output_dir / f"{prefix}_transcript_{ts}.txt"
-        with open(self._transcript_file, "w", encoding="utf-8") as f:
-            f.write(f"{app} Meeting Transcript\n")
-            f.write(f"Started : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-            f.write(f"Model   : whisper/{self.model_size}\n")
-            f.write("=" * 64 + "\n\n")
-        print(f"[INFO] Transcript → {self._transcript_file}")
 
-    def _close_transcript(self):
-        if not self._transcript_file:
-            return
-        with open(self._transcript_file, "a", encoding="utf-8") as f:
-            f.write(f"\n{'=' * 64}\n")
-            f.write(f"Ended   : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        print(f"[INFO] Transcript saved: {self._transcript_file}")
-        self._generate_summary()
-
-    def _generate_summary(self):
-        """Generate a Fireflies-style summary and append it to the transcript."""
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-        if not api_key:
-            print("[INFO] No ANTHROPIC_API_KEY set — skipping summary.")
-            return
-
-        # Read the transcript lines (skip the header)
+# ── Speech-to-text ────────────────────────────────────────────────────────────
+def _add_cuda_dlls():
+    """Let CTranslate2 find cuBLAS/cuDNN from an installed torch or nvidia-* wheel, without importing torch."""
+    for pkg, sub in (("torch", "lib"), ("nvidia.cublas", "bin"), ("nvidia.cudnn", "bin")):
         try:
-            raw = self._transcript_file.read_text(encoding="utf-8")
-        except Exception:
-            return
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            continue
+        if spec and spec.submodule_search_locations:
+            d = Path(list(spec.submodule_search_locations)[0]) / sub
+            if d.is_dir():
+                os.add_dll_directory(str(d))
 
-        # Extract only the timestamped lines
-        lines = [l for l in raw.splitlines() if l.startswith("[")]
+
+def load_model(name: str):
+    from faster_whisper import WhisperModel
+    try:
+        _add_cuda_dlls()
+        model = WhisperModel(name, device="cuda", compute_type="int8_float16")
+        list(model.transcribe(np.zeros(SAMPLE_RATE, np.float32))[0])  # warm-up: fails fast if cuDNN is missing
+        log.info("Whisper %s on GPU", name)
+        return model
+    except Exception as exc:
+        log.warning("GPU unavailable (%s) — using %s on CPU", exc, CPU_MODEL)
+        return WhisperModel(CPU_MODEL, device="cpu", compute_type="int8", cpu_threads=4)
+
+
+def clean(text: str) -> str:
+    """Strip Whisper hallucinations; drop lines that are only the prompt echoed back."""
+    text = HALLUCINATIONS.sub("", text).strip()
+    if set(re.findall(r"[a-z]+", text.lower())) <= {"theek", "hai", "haan", "you"}:
+        return ""
+    return text
+
+
+def transcribe(model, audio: np.ndarray, t0: float, speaker: str) -> list[tuple[float, str, str]]:
+    """Return [(wall_time, speaker, text)], one entry per run of speech without long gaps."""
+    # Pick English or Hindi only — free auto-detect turns faint audio into
+    # Vietnamese/Japanese hallucinations
+    _, _, probs = model.detect_language(audio, vad_filter=True)
+    probs = dict(probs)
+    language = "hi" if probs.get("hi", 0) > probs.get("en", 0) else "en"
+    segments, _ = model.transcribe(
+        audio,
+        language=language,
+        initial_prompt=HINGLISH_PROMPT,
+        vad_filter=True,                  # Silero VAD skips silence → no hallucinated filler
+        vad_parameters={"min_silence_duration_ms": 500},
+        condition_on_previous_text=False,
+        beam_size=5,
+    )
+    lines: list[list] = []
+    last_end = -1e9
+    for seg in segments:
+        # Drop low-confidence guesses and near-silent audio (e.g. speaker echo on the mic)
+        level = _rms(audio[int(seg.start * SAMPLE_RATE):int(seg.end * SAMPLE_RATE)])
+        text = clean(seg.text) if seg.avg_logprob > -1.0 and level > MIN_SPEECH_RMS else ""
+        if not text:
+            continue
+        if lines and seg.start - last_end < 2.0:
+            lines[-1][2] += " " + text
+        else:
+            lines.append([t0 + seg.start, speaker, text])
+        last_end = seg.end
+    return [tuple(l) for l in lines]
+
+
+# ── Transcript file ───────────────────────────────────────────────────────────
+class Transcript:
+    def __init__(self, out_dir: Path, app: str, model_name: str):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.started = datetime.now()
+        self.path = out_dir / f"{app.lower()}_transcript_{self.started:%Y%m%d_%H%M%S}.txt"
+        self.header = (f"{app} Meeting Transcript\n"
+                       f"Started : {self.started:%Y-%m-%d %H:%M:%S}\n"
+                       f"Model   : faster-whisper/{model_name}\n"
+                       f"Speakers: Me = microphone, Them = meeting audio\n"
+                       + "=" * 64 + "\n\n")
+        self.lines: list[tuple[float, str, str]] = []
+        self.path.write_text(self.header, encoding="utf-8")
+        log.info("Transcript → %s", self.path)
+
+    @staticmethod
+    def fmt(line) -> str:
+        t, speaker, text = line
+        return f"[{datetime.fromtimestamp(t):%H:%M:%S}] {speaker}: {text}"
+
+    def add(self, lines):
         if not lines:
-            print("[INFO] Transcript too short to summarise.")
             return
+        self.lines.extend(lines)
+        with open(self.path, "a", encoding="utf-8") as f:   # live append — survives a crash
+            f.writelines(self.fmt(l) + "\n" for l in lines)
 
-        transcript_text = "\n".join(lines)
-        print("[INFO] Generating meeting summary with Claude...")
+    def finalize(self, summarize: bool = True):
+        """Rewrite in time order, drop mic echoes of the speakers, append summary."""
+        them = [l for l in self.lines if l[1] == "Them"]
 
-        prompt = f"""You are an expert meeting assistant. Analyze the meeting transcript below and produce a structured summary in the style of Fireflies.ai / Otter.ai.
+        def is_echo(line):
+            t, _, text = line
+            return any(abs(t - u) < 10 and difflib.SequenceMatcher(
+                None, text.lower(), v.lower()).ratio() > 0.6 for u, _, v in them)
+
+        lines = sorted((l for l in self.lines if l[1] == "Them" or not is_echo(l)), key=lambda l: l[0])
+        body = "\n".join(self.fmt(l) for l in lines)
+        text = (self.header + body + f"\n\n{'=' * 64}\n"
+                f"Ended   : {datetime.now():%Y-%m-%d %H:%M:%S}\n")
+        summary = summarize_meeting(body) if summarize and lines else ""
+        if summary:
+            text += f"\n\n{'=' * 64}\nAI MEETING SUMMARY\n{'=' * 64}\n\n{summary}\n"
+        self.path.write_text(text, encoding="utf-8")
+        log.info("Transcript saved: %s (%d lines)", self.path, len(lines))
+
+
+SUMMARY_PROMPT = """You are an expert meeting assistant. Analyze the meeting transcript below and produce a structured summary in the style of Fireflies.ai / Otter.ai.
+
+Each line is labelled with the speaker: "Me" is the person who recorded the meeting (Vibhor), "Them" is everyone else on the call.
 
 TRANSCRIPT:
-{transcript_text}
+{transcript}
 
 Produce the summary in exactly this format (use the exact section headers):
 
@@ -422,9 +323,7 @@ Produce the summary in exactly this format (use the exact section headers):
 [3-5 sentence overview of what the meeting was about and the main outcomes]
 
 ## Key Topics Discussed
-- [topic 1]
-- [topic 2]
-- [topic 3]
+- [topic]
 (list all main topics covered)
 
 ## Action Items
@@ -432,298 +331,222 @@ Produce the summary in exactly this format (use the exact section headers):
 (list every concrete task or follow-up mentioned; write "None identified" if there are none)
 
 ## Decisions Made
-- [decision 1]
-- [decision 2]
-(list key decisions or conclusions reached; write "None identified" if there are none)
+- [decision]
+(write "None identified" if there are none)
 
 ## Questions Raised
-- [question 1]
-- [question 2]
-(list unresolved questions or topics that need follow-up; write "None identified" if there are none)
+- [question]
+(unresolved questions or topics that need follow-up; write "None identified" if there are none)
 
 ## Key Takeaways
-- [takeaway 1]
-- [takeaway 2]
-- [takeaway 3]
+- [takeaway]
 (3-5 most important points anyone who missed the meeting should know)
 
 Keep the language clear and professional. If the transcript is in Hinglish, write the summary in English."""
 
-        try:
-            import anthropic
-            try:
-                import truststore
-                truststore.inject_into_ssl()
-            except ImportError:
-                pass
-            client = anthropic.Anthropic(api_key=api_key)
-            message = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=1024,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            summary = message.content[0].text.strip()
 
-            with open(self._transcript_file, "a", encoding="utf-8") as f:
-                f.write(f"\n\n{'=' * 64}\n")
-                f.write("AI MEETING SUMMARY\n")
-                f.write(f"{'=' * 64}\n\n")
-                f.write(summary)
-                f.write("\n")
+def summarize_meeting(transcript: str) -> str:
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        log.info("No ANTHROPIC_API_KEY set — skipping summary.")
+        return ""
+    import anthropic
+    try:
+        message = anthropic.Anthropic().messages.create(
+            model="claude-haiku-4-5",
+            max_tokens=4000,
+            messages=[{"role": "user", "content": SUMMARY_PROMPT.format(transcript=transcript)}],
+        )
+        return next((b.text for b in message.content if b.type == "text"), "").strip()
+    except anthropic.APIError as exc:
+        log.warning("Summary generation failed: %s", exc)
+        return ""
 
-            print("[INFO] Meeting summary added to transcript.")
 
-        except Exception as exc:
-            print(f"[WARN] Summary generation failed: {exc}")
+# ── Meeting worker (separate process — all its RAM/VRAM is freed on exit) ─────
+def record_meeting(app: str, stop, model_name: str, out_dir: str):
+    setup_logging()
+    try:
+        import truststore   # BCG ZScaler proxy: trust the Windows cert store
+        truststore.inject_into_ssl()
+    except ImportError:
+        pass
+    psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)   # never starve the call itself
 
-    def _append(self, ts: datetime, text: str):
-        if not text:
-            return
-        line = f"[{ts.strftime('%H:%M:%S')}] {text}\n"
-        print(line, end="", flush=True)
-        if self._transcript_file:
-            with open(self._transcript_file, "a", encoding="utf-8") as f:
-                f.write(line)
+    recorder = Recorder()
+    recorder.start()                       # capture before the model loads — no audio lost
+    transcript = Transcript(Path(out_dir), app, model_name)
+    try:
+        model = load_model(model_name)
 
-    # ── Background threads ─────────────────────────────────────────────────────
-    def _collection_thread(self):
-        """Drains audio every chunk_duration seconds and enqueues for transcription."""
-        while self._zoom_active and not self._stop_event.is_set():
-            time.sleep(self.chunk_duration)
-            audio = self.recorder.drain()
-            if audio is not None:
-                self._audio_q.put((datetime.now(), audio))
+        def drain(final=False):
+            for src in recorder.sources:
+                while (chunk := src.take(final)) is not None:
+                    t0, audio = chunk
+                    transcript.add(transcribe(model, audio, t0, src.label))
+                    if not final:
+                        break
 
-    def _transcription_thread(self):
-        """Pops audio chunks, transcribes, and writes timestamped lines."""
-        while not self._stop_event.is_set() or not self._audio_q.empty():
-            try:
-                ts, audio = self._audio_q.get(timeout=2)
-            except queue.Empty:
-                continue
-            text = self._transcribe(audio)
-            self._append(ts, text)
-            self._audio_q.task_done()
+        while not stop.wait(1.0):
+            drain()
+        recorder.stop()
+        drain(final=True)
+    except Exception:
+        log.exception("Meeting worker failed")
+    finally:
+        recorder.stop()
+        transcript.finalize()
 
-    # ── Meeting detection ───────────────────────────────────────────────────────
-    @staticmethod
-    def _zoom_in_meeting() -> bool:
-        """True when CptHost.exe is running (Zoom spawns it only during meetings)."""
-        for proc in psutil.process_iter(["name"]):
-            try:
-                if proc.info["name"] == ZOOM_IN_MEETING_PROCESS:
-                    return True
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+
+# ── Meeting detection ─────────────────────────────────────────────────────────
+def _running(names: set[str]) -> set[int]:
+    pids = set()
+    for proc in psutil.process_iter(["name", "pid"]):
+        if proc.info["name"] in names:
+            pids.add(proc.info["pid"])
+    return pids
+
+
+def _teams_in_meeting() -> bool:
+    """
+    Teams has no dedicated meeting process, so check window titles: an active
+    meeting produces '<Topic> | Microsoft Teams' (not a nav page like 'Chat').
+    Falls back to whether Teams has an active audio session.
+    """
+    teams_pids = _running(TEAMS_PROCESSES)
+    if not teams_pids:
         return False
 
-    @staticmethod
-    def _teams_in_meeting() -> bool:
-        """
-        True when a Teams meeting/call is active.
-        Teams has no dedicated meeting process, so we check window titles:
-        an active meeting produces a window like '<Topic> | Microsoft Teams'
-        (the title is never just 'Microsoft Teams' alone during a call).
-        """
-        import ctypes
-        import ctypes.wintypes
+    import ctypes
+    import ctypes.wintypes
+    user32 = ctypes.windll.user32
+    titles: list[str] = []
 
-        # Quick check: is Teams even running?
-        teams_running = False
-        for proc in psutil.process_iter(["name"]):
-            try:
-                if proc.info["name"] in TEAMS_PROCESSES:
-                    teams_running = True
-                    break
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        if not teams_running:
-            return False
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def _enum_cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                titles.append(buf.value.lower())
+        return True
 
-        # Enumerate all visible window titles
-        titles: list[str] = []
+    user32.EnumWindows(_enum_cb, 0)
 
-        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
-        def _enum_cb(hwnd, _):
-            if ctypes.windll.user32.IsWindowVisible(hwnd):
-                length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
-                if length > 0:
-                    buf = ctypes.create_unicode_buffer(length + 1)
-                    ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
-                    titles.append(buf.value)
+    NON_MEETING_PAGES = {
+        "activity", "chat", "teams", "calendar", "files", "apps", "calls", "help",
+        "settings", "notifications", "dashboard", "new chat", "microsoft teams",
+        "meet app", "new meeting", "people", "assignments",
+    }
+    for tl in titles:
+        if "call with" in tl or "meeting now" in tl:
             return True
-
-        ctypes.windll.user32.EnumWindows(_enum_cb, 0)
-
-        # These are normal Teams navigation pages — NOT meetings
-        NON_MEETING_PAGES = {
-            "activity", "chat", "teams", "calendar", "files",
-            "apps", "calls", "help", "settings", "notifications",
-            "dashboard", "new chat", "microsoft teams",
-            "meet app",       # Teams meeting scheduling tab
-            "new meeting",    # Teams meeting creation form
-            "people",         # Teams contacts tab
-            "assignments",    # Teams edu tab
-        }
-
-        for title in titles:
-            tl = title.lower()
-
-            # Explicit call/meeting keywords — always a meeting
-            if "call with" in tl or "meeting now" in tl:
+        if "| microsoft teams" in tl:
+            page = tl.split("| microsoft teams")[0].strip().rstrip("|").strip()
+            is_nav = any(page == nav or page.startswith(nav + " |") or page.startswith(nav + ",")
+                         for nav in NON_MEETING_PAGES)
+            if page and not is_nav:
                 return True
 
-            # "<Topic> | Microsoft Teams" — only if topic is not a nav page
-            if "| microsoft teams" in tl:
-                # Extract the part before the first " | Microsoft Teams"
-                page = tl.split("| microsoft teams")[0].strip().rstrip("|").strip()
-                # A nav page title starts with a known nav keyword
-                is_nav = any(page == nav or page.startswith(nav + " |") or page.startswith(nav + ",")
-                             for nav in NON_MEETING_PAGES)
-                if page and not is_nav:
-                    return True
-
-        # Fallback: "Meet App | ..." title appears both in scheduling AND active meetings.
-        # Use audio session state to distinguish — Teams has an active audio session
-        # only when a real call is in progress.
-        return ZoomTranscriber._teams_has_active_audio()
-
-    @staticmethod
-    def _teams_has_active_audio() -> bool:
-        """True if any ms-teams.exe process has an active (state=1) audio session."""
-        try:
-            from pycaw.pycaw import AudioUtilities
-            teams_pids = set()
-            for proc in psutil.process_iter(["name", "pid"]):
-                try:
-                    if proc.info["name"] in TEAMS_PROCESSES:
-                        teams_pids.add(proc.info["pid"])
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-            for session in AudioUtilities.GetAllSessions():
-                if (session.Process
-                        and session.Process.pid in teams_pids
-                        and session.State == 1):   # AudioSessionStateActive
-                    return True
-        except Exception:
-            pass
+    # "Meet App | ..." appears both when scheduling and in calls — an active
+    # Teams audio session only exists during a real call.
+    try:
+        from pycaw.pycaw import AudioUtilities
+        return any(s.Process and s.Process.pid in teams_pids and s.State == 1
+                   for s in AudioUtilities.GetAllSessions())
+    except Exception:
         return False
 
-    @staticmethod
-    def _detect_meeting() -> str | None:
-        """
-        Returns 'Zoom', 'Teams', or None depending on which (if any)
-        meeting is currently active.
-        """
-        if ZoomTranscriber._zoom_in_meeting():
-            return "Zoom"
-        if ZoomTranscriber._teams_in_meeting():
-            return "Teams"
-        return None
 
-    # ── Main loop ──────────────────────────────────────────────────────────────
-    def run(self):
-        self._load_model()
-        print(f"[INFO] Waiting for a Zoom or Teams meeting (checks every {POLL_INTERVAL}s)…")
-        print(f"[INFO] Output dir: {self.output_dir}")
-        print("[INFO] Press Ctrl+C to quit.\n")
-
-        meeting_active = False   # True while recording
-        collect_t = None
-        transcribe_t = None
-
-        try:
-            while not self._stop_event.is_set():
-                app = self._detect_meeting()   # "Zoom", "Teams", or None
-
-                # Meeting just started ─────────────────────────────────────────
-                if app and not meeting_active:
-                    print(f"\n[INFO] {app} meeting detected — recording started.")
-                    self._zoom_active = True
-                    self._open_transcript(app)
-                    self.recorder.start()
-
-                    self._stop_event.clear()
-                    collect_t = threading.Thread(
-                        target=self._collection_thread, daemon=True
-                    )
-                    transcribe_t = threading.Thread(
-                        target=self._transcription_thread, daemon=True
-                    )
-                    collect_t.start()
-                    transcribe_t.start()
-                    meeting_active = True
-
-                # Meeting just ended ───────────────────────────────────────────
-                elif not app and meeting_active:
-                    print("\n[INFO] Meeting ended — finishing transcription…")
-                    self._zoom_active = False
-                    self.recorder.stop()
-
-                    # Flush any remaining audio
-                    final_audio = self.recorder.drain()
-                    if final_audio is not None:
-                        self._audio_q.put((datetime.now(), final_audio))
-
-                    if collect_t:
-                        collect_t.join(timeout=5)
-                    self._stop_event.set()
-                    if transcribe_t:
-                        transcribe_t.join(timeout=120)
-
-                    self._close_transcript()
-                    self._stop_event.clear()
-                    meeting_active = False
-                    print("\n[INFO] Watching for next meeting…\n")
-
-                time.sleep(POLL_INTERVAL)
-
-        except KeyboardInterrupt:
-            print("\n[INFO] Interrupted by user.")
-            self._zoom_active = False
-            self.recorder.stop()
-            final_audio = self.recorder.drain()
-            if final_audio is not None:
-                self._audio_q.put((datetime.now(), final_audio))
-            self._stop_event.set()
-            if transcribe_t:
-                transcribe_t.join(timeout=120)
-            if meeting_active:
-                self._close_transcript()
-            print("[INFO] Done.")
+def detect_meeting() -> str | None:
+    """Return 'Zoom', 'Teams', or None."""
+    if _running({ZOOM_IN_MEETING_PROCESS}):
+        return "Zoom"
+    if _teams_in_meeting():
+        return "Teams"
+    return None
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+# ── Watcher (lightweight — no audio or ML libraries loaded here) ──────────────
+def watch(model_name=DEFAULT_MODEL, out_dir=DEFAULT_OUTPUT, on_status=lambda s: None,
+          should_run=lambda: True):
+    setup_logging()
+    log.info("Watching for Zoom/Teams meetings (every %ds)…", POLL_INTERVAL)
+    on_status("Waiting for meeting...")
+    worker, stop = None, None
+    finishing: list[mp.Process] = []   # workers still writing transcript/summary
+
+    def end_meeting():
+        nonlocal worker
+        stop.set()
+        finishing.append(worker)
+        worker = None
+        on_status("Saving transcript...")
+
+    try:
+        while should_run():
+            app = detect_meeting()
+            if app and worker is None:
+                log.info("%s meeting detected — recording.", app)
+                stop = mp.Event()
+                worker = mp.Process(target=record_meeting, args=(app, stop, model_name, str(out_dir)))
+                worker.start()
+                on_status(f"Recording: {app}")
+            elif not app and worker is not None:
+                log.info("Meeting ended — finishing transcript.")
+                end_meeting()
+
+            finishing[:] = [p for p in finishing if p.is_alive()]
+            if worker is None and not finishing:
+                on_status("Waiting for meeting...")
+            time.sleep(POLL_INTERVAL)
+    except KeyboardInterrupt:
+        log.info("Interrupted by user.")
+    finally:
+        if worker is not None:
+            end_meeting()
+        for p in finishing:
+            p.join()
+
+
+# ── Self-test ─────────────────────────────────────────────────────────────────
+def selftest(model_name: str):
+    """Play a tone, confirm mic + loopback capture, then time the model."""
+    setup_logging()
+    import pyaudiowpatch as pyaudio
+    rec = Recorder()
+    rec.start()
+    t = np.linspace(0, 2, 2 * 48000, endpoint=False)
+    out = rec._pa.open(format=pyaudio.paFloat32, channels=1, rate=48000, output=True)
+    out.write((0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32).tobytes())
+    out.close()
+    time.sleep(0.5)
+    for src in rec.sources:
+        src._pull()
+        print(f"{src.label:5s} {len(src.buf) / src.rate:4.1f}s captured, rms {_rms(src.buf):.4f}")
+    rec.stop()
+
+    t = time.time()
+    model = load_model(model_name)
+    print(f"model load {time.time() - t:.1f}s")
+    t = time.time()
+    transcribe(model, np.zeros(10 * SAMPLE_RATE, np.float32), time.time(), "Me")
+    print(f"10s silence transcribed in {time.time() - t:.2f}s")
+    print(f"peak RAM {psutil.Process().memory_info().peak_wset / 1e6:.0f} MB")
+
+
 def main():
-    parser = argparse.ArgumentParser(
-        description="Auto-transcribe Zoom and Teams meetings with OpenAI Whisper."
-    )
-    parser.add_argument(
-        "--model",
-        default="base",
-        choices=["tiny", "base", "small", "medium", "large"],
-        help="Whisper model size (default: base)",
-    )
-    parser.add_argument(
-        "--output",
-        default=None,
-        metavar="DIR",
-        help="Directory to save transcripts (default: ~/Documents/ZoomTranscripts)",
-    )
-    parser.add_argument(
-        "--chunk",
-        type=int,
-        default=30,
-        metavar="SECS",
-        help="Seconds of audio per transcription chunk (default: 30)",
-    )
+    parser = argparse.ArgumentParser(description="Auto-transcribe Zoom and Teams meetings.")
+    parser.add_argument("--model", default=DEFAULT_MODEL,
+                        help=f"faster-whisper model for the GPU (default: {DEFAULT_MODEL})")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT), metavar="DIR",
+                        help="Directory to save transcripts")
+    parser.add_argument("--selftest", action="store_true", help="Check audio capture and the model")
     args = parser.parse_args()
-
-    ZoomTranscriber(
-        model_size=args.model,
-        output_dir=args.output,
-        chunk_duration=args.chunk,
-    ).run()
+    if args.selftest:
+        selftest(args.model)
+    else:
+        watch(args.model, Path(args.output))
 
 
 if __name__ == "__main__":

@@ -1,180 +1,99 @@
 # Zoom & Teams Meeting Transcriber
 
-Automatically detects when you join a Zoom or Microsoft Teams meeting, records both your microphone and the remote participants' audio, transcribes everything using OpenAI Whisper, and saves a timestamped transcript to your Documents folder — all silently in the background.
+Automatically detects when you join a Zoom or Microsoft Teams meeting, records **both sides** of the conversation, transcribes them locally with Whisper, labels who spoke (`Me` / `Them`), and adds an AI summary — all silently from the system tray.
+
+---
+
+## Versions
+
+Download either from the [Releases page](https://github.com/vibhor-kansaltant/Hinglish-Meeting-Summary/releases):
+
+| Version | Best for | Notes |
+|---|---|---|
+| **v2.0** (this) | PCs with an NVIDIA GPU (works on CPU too) | faster-whisper `large-v3-turbo`, both sides captured with no extra setup, Me/Them labels, light on RAM |
+| **v1.0** | Original setup | OpenAI Whisper `medium` on CPU; needs VB-Cable to capture the other side |
 
 ---
 
 ## Features
 
-- **Auto-detection** — Watches for Zoom and Teams meetings in the background. Recording starts the moment you join a call and stops when you leave. No manual action needed.
-- **Both sides of the conversation** — Captures your microphone (your voice) and system audio via VB-Cable (remote participants' voices) simultaneously and mixes them together.
-- **OpenAI Whisper transcription** — Uses the locally-installed Whisper `medium` model. Runs 100% on your machine — no internet required after first setup, no data sent anywhere.
-- **English & Hindi support** — Optimised for English and Hindi (Hinglish code-switching). The language hint ensures Whisper handles mixed-language conversations accurately.
-- **Timestamped transcripts** — Every 30 seconds of audio is transcribed and appended as a new line with the exact time, e.g. `[14:32:05] Let's get started with the agenda...`
-- **Separate files per meeting** — Each meeting gets its own transcript file named `zoom_transcript_YYYYMMDD_HHMMSS.txt` or `teams_transcript_YYYYMMDD_HHMMSS.txt`.
-- **Silent system tray app** — Runs as a tray icon with no visible terminal window. Right-click the tray icon to check status or open the transcripts folder.
-- **Auto-start on login** — Installed to the Windows Startup folder so it's always running when you log in.
-- **Smart Teams detection** — Only triggers on active Teams calls, not when browsing the Teams app (chat, calendar, new meeting form, etc.).
+- **Auto-detection** — recording starts when you join a call and stops when you leave.
+- **Both sides of the call, no setup** — your mic plus whatever your speakers/headphones play (Windows WASAPI loopback). No VB-Cable, no Stereo Mix, no Zoom/Teams audio settings to change.
+- **Speaker labels** — `Me:` (your mic) and `Them:` (everyone else), merged in time order. Lines where your mic only picked up the speakers are removed.
+- **faster-whisper `large-v3-turbo`** — near large-v3 accuracy, runs on the NVIDIA GPU (~25× real time). Falls back to `small` on CPU if no GPU is available.
+- **Clean output** — Silero VAD skips silence, language is restricted to English/Hindi, and low-confidence guesses are dropped, so no "Thanks for watching!" or random-language hallucinations.
+- **Natural cuts** — audio is split at pauses (12–40 s), not mid-sentence.
+- **AI summary** — Claude Haiku 4.5 writes a Fireflies-style summary at the end (needs `ANTHROPIC_API_KEY`).
+- **Light on your PC** — the tray app only watches for meetings (no ML loaded). A separate worker process loads the model when a meeting starts, runs at below-normal priority, and exits afterwards so all RAM/VRAM is freed.
 
 ---
 
-## Requirements
+## Install
 
-### 1. Python 3.10 or higher
-Download from [python.org](https://python.org). During installation, tick **"Add Python to PATH"**.
+1. Python 3.10+ ([python.org](https://python.org), tick **Add Python to PATH**)
+2. Double-click **`INSTALL.bat`** — installs packages and creates the Desktop shortcut
+3. Optional: set `ANTHROPIC_API_KEY` as a Windows user environment variable for summaries
 
-### 2. VB-Audio Virtual Cable (free)
-Required to capture remote participants' audio.
-- Download from [vb-audio.com/Cable](https://vb-audio.com/Cable)
-- Extract the zip, right-click `VBCABLE_Setup_x64.exe` → **Run as Administrator**
-- Restart your PC after installation
+First meeting downloads the `large-v3-turbo` model (~1.6 GB, one time).
 
-### 3. Configure audio (one-time after VB-Cable install)
-
-**Zoom:**
-Go to Zoom → Settings → Audio → **Speaker** → set to `CABLE Input (VB-Audio Virtual Cable)`
-
-**Microsoft Teams:**
-Go to Teams → Settings → Devices → **Speaker** → set to `CABLE Input (VB-Audio Virtual Cable)`
-
-**So you can still hear the meeting:**
-- Press `Win + R`, type `mmsys.cpl`, press Enter
-- Go to the **Recording** tab
-- Right-click **CABLE Output (VB-Audio Virtual Cable)** → Properties
-- Click the **Listen** tab → tick **"Listen to this device"**
-- Set **Playback through** to `Default` (your speakers/headphones)
-- Click OK
-
----
-
-## Installation
-
-1. Extract this zip to any folder (e.g. `C:\Tools\ZoomTeamsTranscriber`)
-2. Double-click **`INSTALL.bat`**
-3. The installer will:
-   - Check Python is installed
-   - Install all required Python packages
-   - Set up ffmpeg automatically
-   - Check for VB-Cable and warn if missing
-   - Create a Desktop shortcut
-4. A **"Zoom Transcriber"** icon will appear on your Desktop
-
-> **First launch:** Whisper will download the `medium` model (~1.5 GB) on the first run. This is a one-time download and may take a few minutes depending on your connection.
+Check everything works:
+```
+python zoom_transcriber.py --selftest
+```
+It plays a short tone and reports how much audio the mic and the loopback captured, then times the model.
 
 ---
 
 ## Usage
 
-### Starting the app
-Double-click the **Zoom Transcriber** icon on your Desktop or taskbar.
-The app starts silently — no window will open.
+Launch **Zoom Transcriber** from the Desktop/taskbar — it runs in the system tray. Right-click the tray icon:
 
-### System tray icon
-Look for the icon in the **system tray** (bottom-right corner of your taskbar, near the clock). Right-click it for options:
-
-| Menu item | Description |
+| Menu item | Meaning |
 |---|---|
-| `Waiting for meeting...` | App is idle, watching for a meeting to start |
-| `Recording: Zoom` | Actively recording a Zoom meeting |
-| `Recording: Teams` | Actively recording a Teams meeting |
-| `Saving transcript...` | Meeting ended, processing final audio chunk |
-| **Open Transcripts Folder** | Opens the folder containing all transcripts |
-| **Quit** | Stops the app completely |
+| `Waiting for meeting...` | Idle, watching for a meeting |
+| `Recording: Zoom` / `Recording: Teams` | Recording and transcribing |
+| `Saving transcript...` | Meeting ended, finishing transcript + summary |
+| **Open Transcripts Folder** | Opens `Documents\ZoomTranscripts` |
+| **Quit** | Stops the app (finishes any in-progress transcript first) |
 
-### During a meeting
-- Join your Zoom or Teams call as normal
-- The tray icon status will change to `Recording: Zoom` or `Recording: Teams`
-- Every 30 seconds, audio is transcribed and appended to the transcript file
-- Leave the meeting — the app automatically finalises the transcript
-
-### Finding your transcripts
-Transcripts are saved to:
+Transcripts are saved as `zoom_transcript_YYYYMMDD_HHMMSS.txt` / `teams_transcript_...txt`:
 ```
-C:\Users\<YourName>\Documents\ZoomTranscripts\
-```
-Files are named:
-```
-zoom_transcript_20260310_143000.txt
-teams_transcript_20260310_160000.txt
-```
-
-Each transcript looks like:
-```
-Zoom Meeting Transcript
-Started : 2026-03-10 14:30:00
-Model   : whisper/medium
+Teams Meeting Transcript
+Started : 2026-12-22 14:30:00
+Model   : faster-whisper/large-v3-turbo
+Speakers: Me = microphone, Them = meeting audio
 ================================================================
 
-[14:30:35] Good morning everyone, let's get started.
-[14:31:05] I wanted to follow up on the proposal from last week.
-[14:31:35] Haan, maine dekha tha, looks good to me.
-[14:32:05] Great, so we're aligned on the timeline then.
-
-================================================================
-Ended   : 2026-03-10 15:00:00
+[14:30:35] Them: Good morning, let's get started.
+[14:30:41] Me: Haan, maine proposal dekha tha, looks good to me.
+...
 ```
+
+Lines are appended live during the meeting; when it ends, the file is rewritten in time order with the summary added.
 
 ---
 
 ## Troubleshooting
 
-**Only my voice is being transcribed, not the other person's**
-- Make sure VB-Cable is installed and your Zoom/Teams speaker is set to `CABLE Input`
-- Make sure "Listen to this device" is enabled on CABLE Output (see Requirements above)
-
-**App is not detecting my meeting**
-- For Zoom: The app detects `CptHost.exe` which Zoom only spawns during an active call (not just when the app is open)
-- For Teams: The app checks window titles. If your meeting isn't being detected, the window title may be unusual — contact the person who shared this tool
-
-**Transcription quality is poor**
-- Make sure you have a stable audio setup (not too much background noise)
-- The `medium` model works best — do not change to `tiny` or `base`
-- Transcription is processed every 30 seconds, so there is always a short delay
-
-**The app is not auto-starting after reboot**
-- Run `INSTALL.bat` again — it will recreate the startup shortcut
-
-**Where are the model files stored?**
-Whisper model files are cached at:
-```
-C:\Users\<YourName>\.cache\whisper\
-```
-You can delete this folder to free up ~1.5 GB of disk space, but the model will re-download on next launch.
+- **"Them" lines missing** — the app records your *default* playback device. If you switch speakers/headphones mid-meeting, the new device is picked up from the next meeting. Run `--selftest` to check.
+- **Meeting not detected** — Zoom: detected via `CptHost.exe` (only exists during a call). Teams: detected via window titles / an active Teams audio session.
+- **Something went wrong** — see `transcriber.log` in the app folder.
+- **Different model** — `pythonw tray_app.py --model large-v3` (slightly more accurate, heavier) or `--model medium`.
 
 ---
 
 ## Privacy
 
-- All processing happens **100% locally** on your machine
-- No audio or transcript data is ever sent to any server
-- Whisper runs entirely offline after the initial model download
-- Transcripts are only stored in your local `Documents\ZoomTranscripts` folder
+Audio is transcribed **locally**. Only the finished text transcript is sent to the Anthropic API for the summary, and only if `ANTHROPIC_API_KEY` is set.
 
 ---
 
-## Technical Details
-
-| Component | Details |
-|---|---|
-| Transcription engine | OpenAI Whisper `medium` model |
-| Mic capture | Windows WASAPI, Intel Smart Sound / Realtek |
-| System audio capture | VB-Audio Virtual Cable (CABLE Output) |
-| Audio sample rate | 16 kHz (Whisper standard) |
-| Chunk duration | 30 seconds per transcription batch |
-| Zoom detection | `CptHost.exe` process (active meeting only) |
-| Teams detection | Window title pattern matching |
-| Supported languages | English, Hindi (and most other languages) |
-
----
-
-## Files in this package
+## Files
 
 | File | Description |
 |---|---|
-| `INSTALL.bat` | One-click installer — run this first |
+| `INSTALL.bat` | One-click installer |
 | `tray_app.py` | System tray launcher (what the shortcut runs) |
-| `zoom_transcriber.py` | Core transcription engine |
-| `create_icon.py` | Creates the desktop shortcut and icon |
-| `run.bat` | Alternative terminal launcher (for debugging) |
-| `zoom_transcriber.ico` | App icon |
-| `README.md` | This file |
+| `zoom_transcriber.py` | Meeting detection, audio capture, transcription, summary |
+| `create_icon.py` / `update_shortcuts.py` | Create / refresh the shortcuts |
+| `run.bat` | Terminal launcher (for debugging) |
