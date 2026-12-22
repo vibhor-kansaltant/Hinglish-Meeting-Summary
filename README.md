@@ -10,7 +10,7 @@ Download either from the [Releases page](https://github.com/vibhor-kansaltant/Hi
 
 | Version | Best for | Notes |
 |---|---|---|
-| **v2.0** (this) | PCs with an NVIDIA GPU (works on CPU too) | faster-whisper `large-v3-turbo`, both sides captured with no extra setup, Me/Them labels, light on RAM |
+| **v2.1** (this) | PCs with an NVIDIA GPU (works on CPU too) | faster-whisper `large-v3-turbo`, both sides captured with no extra setup, Me/Them labels, light on RAM |
 | **v1.0** | Original setup | OpenAI Whisper `medium` on CPU; needs VB-Cable to capture the other side |
 
 ---
