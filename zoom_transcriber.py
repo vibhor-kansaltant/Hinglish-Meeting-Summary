@@ -312,7 +312,7 @@ class Transcript:
 
 SUMMARY_PROMPT = """You are an expert meeting assistant. Analyze the meeting transcript below and produce a structured summary in the style of Fireflies.ai / Otter.ai.
 
-Each line is labelled with the speaker: "Me" is the person who recorded the meeting (Vibhor), "Them" is everyone else on the call.
+Each line is labelled with the speaker: "Me" is the person who recorded the meeting{me}, "Them" is everyone else on the call.
 
 TRANSCRIPT:
 {transcript}
@@ -350,11 +350,13 @@ def summarize_meeting(transcript: str) -> str:
         log.info("No ANTHROPIC_API_KEY set — skipping summary.")
         return ""
     import anthropic
+    name = os.environ.get("MY_NAME", "").strip()   # set in config.env
+    prompt = SUMMARY_PROMPT.format(transcript=transcript, me=f" ({name})" if name else "")
     try:
         message = anthropic.Anthropic().messages.create(
             model="claude-haiku-4-5",
             max_tokens=4000,
-            messages=[{"role": "user", "content": SUMMARY_PROMPT.format(transcript=transcript)}],
+            messages=[{"role": "user", "content": prompt}],
         )
         return next((b.text for b in message.content if b.type == "text"), "").strip()
     except anthropic.APIError as exc:

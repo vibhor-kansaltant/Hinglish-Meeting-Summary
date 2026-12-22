@@ -32,7 +32,9 @@ Download either from the [Releases page](https://github.com/vibhor-kansaltant/Hi
 
 1. Python 3.10+ ([python.org](https://python.org), tick **Add Python to PATH**)
 2. Double-click **`INSTALL.bat`** — installs packages and creates the Desktop shortcut
-3. Optional: set `ANTHROPIC_API_KEY` as a Windows user environment variable for summaries
+3. Optional: copy `config.env.example` to `config.env` and fill in:
+   - `ANTHROPIC_API_KEY` to get AI summaries (or set it as a Windows user environment variable)
+   - `MY_NAME` so the summary refers to you by name instead of "Me"
 
 First meeting downloads the `large-v3-turbo` model (~1.6 GB, one time).
 
